@@ -1,110 +1,160 @@
-package main
+﻿package main
 
 import (
-	"bytes"
+	"bufio"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
-var logMutex sync.Mutex
-var logToStdout bool
-var logFile *os.File
-var logFilePath string
-var logRetentionDays int
-var logConnections bool
-var logFileDisabled bool
+var (
+	logToStdout      bool
+	logFilePath      string
+	logRetentionDays int
+	logConnections   bool
 
-// setupLogger configures terminal and optional file logging. File retention is
-// applied once during startup by dropping timestamped lines older than N days.
+	logChan    chan string
+	logDone    chan struct{}
+	logStarted bool
+)
+
+// setupLogger configures terminal and optional file logging. If file retention
+// is enabled the log file is trimmed on startup, then a background goroutine
+// drains a buffered channel so that the hot path never blocks on disk I/O or
+// contends a mutex. The drain goroutine also runs periodic retention.
 func setupLogger(stdout bool, filePath string, retentionDays int) {
-	logMutex.Lock()
-	defer logMutex.Unlock()
-
 	logToStdout = stdout
-	if filePath == "" {
-		return
-	}
 	logFilePath = filePath
 	logRetentionDays = retentionDays
-	if retentionDays > 0 {
+
+	if !stdout && filePath == "" {
+		return
+	}
+
+	if filePath != "" && retentionDays > 0 {
 		if err := trimLogFile(filePath, retentionDays); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: Cannot trim log file %s: %s\n", filePath, err)
 		}
 	}
-	if dir := filepath.Dir(filePath); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			disableFileLoggerLocked("create log directory", err)
-			return
-		}
-	}
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		disableFileLoggerLocked("open log file", err)
-		return
-	}
-	logFile = f
-	logFileDisabled = false
-	if retentionDays > 0 {
-		go logRetentionLoop()
-	}
+
+	logChan = make(chan string, 4096)
+	logDone = make(chan struct{})
+	logStarted = true
+	go logDrain()
 }
 
 func closeLogger() {
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if logFile != nil {
-		_ = logFile.Close()
-		logFile = nil
+	if logStarted {
+		close(logDone)
 	}
 }
 
-func logRetentionLoop() {
-	ticker := time.NewTicker(24 * time.Hour)
-	defer ticker.Stop()
-	for range ticker.C {
-		enforceLogRetention()
+// logDrain is the single background goroutine that owns all file I/O. It reads
+// formatted log lines from the channel, writes them to stdout and/or the log
+// file, and periodically trims the file when retention is configured. Because
+// only this goroutine touches the file handle there is no mutex contention on
+// the hot path.
+func logDrain() {
+	var f *os.File
+	var disabled bool
+
+	if logFilePath != "" {
+		if dir := filepath.Dir(logFilePath); dir != "." && dir != "" {
+			os.MkdirAll(dir, 0755)
+		}
+		var err error
+		f, err = os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Cannot open log file %s: %s. Activation service continues.\n", logFilePath, err)
+			disabled = true
+		}
+	}
+
+	var retentionTicker <-chan time.Time
+	if logRetentionDays > 0 && logFilePath != "" {
+		tk := time.NewTicker(24 * time.Hour)
+		defer tk.Stop()
+		retentionTicker = tk.C
+	}
+
+	for {
+		select {
+		case line := <-logChan:
+			if logToStdout {
+				fmt.Print(line)
+			}
+			if f != nil && !disabled {
+				if _, err := f.WriteString(line); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: Cannot write log file %s: %s. File logging disabled; activation service continues.\n", logFilePath, err)
+					f.Close()
+					f = nil
+					disabled = true
+				}
+			}
+		case <-retentionTicker:
+			if f != nil {
+				f.Close()
+				f = nil
+			}
+			if err := trimLogFile(logFilePath, logRetentionDays); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: Cannot trim log file %s: %s\n", logFilePath, err)
+			}
+			var err error
+			f, err = os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: Cannot reopen log file %s: %s. File logging disabled; activation service continues.\n", logFilePath, err)
+				disabled = true
+			} else {
+				disabled = false
+			}
+		case <-logDone:
+			if f != nil {
+				f.Close()
+			}
+			// Drain any remaining buffered messages before exit.
+			for {
+				select {
+				case line := <-logChan:
+					if logToStdout {
+						fmt.Print(line)
+					}
+				default:
+					return
+				}
+			}
+		}
 	}
 }
 
-func enforceLogRetention() {
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if logFilePath == "" || logRetentionDays <= 0 {
-		return
-	}
-	if logFile != nil {
-		_ = logFile.Close()
-		logFile = nil
-	}
-	if err := trimLogFile(logFilePath, logRetentionDays); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Cannot trim log file %s: %s\n", logFilePath, err)
-	}
-	f, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		disableFileLoggerLocked("reopen log file", err)
-		return
-	}
-	logFile = f
-	logFileDisabled = false
-}
-
+// trimLogFile keeps only lines whose timestamp is within retentionDays. It
+// streams through the file line-by-line (instead of ReadFile into memory)
+// and writes the result to a temp file, then atomically renames it.
 func trimLogFile(filePath string, retentionDays int) error {
-	raw, err := os.ReadFile(filePath)
+	f, err := os.Open(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
+	defer f.Close()
+
+	tmpPath := filePath + ".tmp"
+	tmp, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+
 	cutoff := time.Now().AddDate(0, 0, -retentionDays)
-	var kept [][]byte
-	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+	scanner := bufio.NewScanner(f)
+	writer := bufio.NewWriter(tmp)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
@@ -112,13 +162,18 @@ func trimLogFile(filePath string, retentionDays int) error {
 		if ok && t.Before(cutoff) {
 			continue
 		}
-		kept = append(kept, line)
+		writer.Write(line)
+		writer.WriteByte('\n')
 	}
-	out := bytes.Join(kept, []byte{'\n'})
-	if len(out) > 0 {
-		out = append(out, '\n')
+	writer.Flush()
+	tmp.Close()
+
+	if err := scanner.Err(); err != nil {
+		os.Remove(tmpPath)
+		return err
 	}
-	return os.WriteFile(filePath, out, 0644)
+
+	return os.Rename(tmpPath, filePath)
 }
 
 func parseLogLineTime(line []byte) (time.Time, bool) {
@@ -129,35 +184,17 @@ func parseLogLineTime(line []byte) (time.Time, bool) {
 	return t, err == nil
 }
 
-// logger writes a single human-readable log line to the terminal and optional
-// file. Callers provide the message body without timestamp.
+// logger formats a timestamped line and sends it to the drain goroutine.
+// The channel send provides natural back-pressure: if the drain goroutine is
+// blocked on slow disk I/O, callers will briefly wait rather than grow memory
+// unboundedly.
 func logger(format string, args ...interface{}) {
-	if !logToStdout && logFile == nil {
+	if !logStarted {
 		return
 	}
 	msg := strings.TrimRight(fmt.Sprintf(format, args...), "\r\n")
 	line := fmt.Sprintf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
-	logMutex.Lock()
-	defer logMutex.Unlock()
-	if logToStdout {
-		fmt.Print(line)
-	}
-	if logFile != nil {
-		if _, err := logFile.WriteString(line); err != nil {
-			disableFileLoggerLocked("write log file", err)
-		}
-	}
-}
-
-func disableFileLoggerLocked(action string, err error) {
-	if logFile != nil {
-		_ = logFile.Close()
-		logFile = nil
-	}
-	if !logFileDisabled {
-		fmt.Fprintf(os.Stderr, "Warning: Cannot %s %s: %s. File logging disabled; activation service continues.\n", action, logFilePath, err)
-	}
-	logFileDisabled = true
+	logChan <- line
 }
 
 // recvExact reads exactly len(buf) bytes or returns false on EOF/error.
@@ -180,6 +217,7 @@ func sendAll(conn net.Conn, data []byte) bool {
 // serveClient handles one TCP connection.
 func serveClient(conn net.Conn, rpcAssocGroup uint32, d *kmsData) {
 	defer conn.Close()
+
 	ipstr := conn.RemoteAddr().String()
 	// Strip "::ffff:" IPv4-mapped prefix to match vlmcsd's IPv4 reporting.
 	if strings.HasPrefix(ipstr, "[::ffff:") {

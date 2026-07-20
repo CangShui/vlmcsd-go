@@ -4,7 +4,15 @@ import (
 	"encoding/binary"
 	"net"
 	"strconv"
+	"sync"
+	"time"
 )
+
+// requestBufPool reduces per-request heap allocations and GC pressure by
+// reusing byte slices across RPC requests.
+var requestBufPool = sync.Pool{
+	New: func() any { return make([]byte, 0, 4096) },
+}
 
 // RPC packet types and flags (rpc.h).
 const (
@@ -90,7 +98,10 @@ func (s *rpcState) createRpcHeader(packetType uint8, size int) rpcHeader {
 // rpcServer is the main RPC server loop for one connection.
 func rpcServer(conn net.Conn, rpcAssocGroup uint32, ipstr string, d *kmsData) {
 	s := &rpcState{NdrCtx: rpcInvalidCtx, Ndr64Ctx: rpcInvalidCtx, CallId: 2}
+	timeout := time.Duration(serverTimeout) * time.Second
+
 	for {
+		conn.SetReadDeadline(time.Now().Add(timeout))
 		var hdrBuf [16]byte
 		if !recvExact(conn, hdrBuf[:]) {
 			return
@@ -123,12 +134,22 @@ func rpcServer(conn net.Conn, rpcAssocGroup uint32, ipstr string, d *kmsData) {
 		if requestLen < 0 || requestLen > 4608 {
 			return
 		}
-		requestBuf := make([]byte, requestLen)
+		// Reuse pooled buffer to reduce GC pressure under high concurrency.
+		pooled := requestBufPool.Get().([]byte)
+		if cap(pooled) < requestLen {
+			pooled = make([]byte, requestLen)
+		} else {
+			pooled = pooled[:requestLen]
+		}
+		requestBuf := pooled
+		conn.SetReadDeadline(time.Now().Add(timeout))
 		if !recvExact(conn, requestBuf) {
+			requestBufPool.Put(pooled)
 			return
 		}
 
 		respPktType, respBody, ok := s.handlePacket(action, requestBuf, conn, rpcAssocGroup, ipstr, d)
+		requestBufPool.Put(pooled)
 		if !ok {
 			return
 		}
@@ -147,6 +168,7 @@ func rpcServer(conn net.Conn, rpcAssocGroup uint32, ipstr string, d *kmsData) {
 		var out []byte
 		out = append(out, encodeRpcHeader(respHdr)...)
 		out = append(out, respBody...)
+		conn.SetWriteDeadline(time.Now().Add(timeout))
 		if !sendAll(conn, out) {
 			return
 		}
